@@ -1137,15 +1137,15 @@ SPECIAL_CODES = ['3A0113417C0', '3A0112485C0', '3A0113147C0', '3A0113418C0', '3A
 @app.route('/generate_delivery_note', methods=['POST'])
 def generate_delivery_note():
     source_file = request.files.get('source_file')
-    pallet_count = request.form.get('pallet_count', 1)
+    pallet_count = request.form.get('pallet_count', 0)
     box_count = request.form.get('box_count', 0)
     if not source_file:
-        return jsonify({"error": "원본 엑셀 파일(20260612.xls)을 업로드해주세요."}), 400
+        return jsonify({"error": "엑셀 파일을 업로드해주세요."}), 400
     try:
         pallet_count = int(pallet_count)
         box_count = int(box_count)
     except:
-        pallet_count, box_count = 1, 0
+        pallet_count, box_count = 0, 0
     template_path = 'MEDIT_Delivery Note_template.xlsx'
     if not os.path.exists(template_path):
         return jsonify({"error": "템플릿 파일이 서버에 존재하지 않습니다."}), 500
