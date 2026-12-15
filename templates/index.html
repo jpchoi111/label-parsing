@@ -142,7 +142,7 @@
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem;">
                 <div class="card picking-card">
                     <h3>Picking List</h3>
-                    <input type="file" id="picking-list-file" accept=".pdf" style="width: calc(100% - 1.2rem); margin-bottom: 1rem;">
+                    <input type="file" id="picking-list-file" accept=".pdf" onchange="window.matchedOrders = [];" style="width: calc(100% - 1.2rem); margin-bottom: 1rem;">
                     <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 1rem;">
                         <label for="start-page" style="font-size: 0.85rem; font-weight: 600; white-space: nowrap;">시작 페이지:</label>
                         <input type="number" id="start-page" value="1" min="1" style="width: 100%;">
@@ -228,6 +228,11 @@
             <div class="card" id="welcome-card" style="text-align: center; color: #888; padding: 4rem 2rem;">
                 <div style="font-size: 3rem; margin-bottom: 1rem;">📊</div>
                 <p>송장을 파싱하거나 데이터를 추가하면<br>여기에 분석 결과가 나타납니다.</p>
+            </div>
+            
+            <!-- Delivery Note 검증 결과 -->
+            <div class="card" id="delivery-note-warning"
+                style="display: none; margin-top: 1.5rem;">
             </div>
         </div>
     </div>
@@ -492,18 +497,28 @@
             const statusDiv = document.getElementById('status');
             statusDiv.innerText = 'Delivery Note 생성 중...';
             
+
             const formData = new FormData();
+
             formData.append('source_file', fileInput.files[0]);
             formData.append('pallet_count', palletInput.value);
             formData.append('box_count', boxInput.value);
-            
+
+            // Picking List 기준 오더 목록 전달
+            formData.append(
+                'matched_orders',
+                JSON.stringify(window.matchedOrders || [])
+            );
+           
             try {
                 const response = await fetch('/generate_delivery_note', {
                     method: 'POST',
                     body: formData
                 });
                 
+                // 정상적인 Excel 응답이면 기존 다운로드 진행
                 if (response.ok) {
+
                     const labelingCount = parseInt(response.headers.get('X-Special-Match-Count') || '0');
                     const totalCartons = parseInt(response.headers.get('X-Total-Cartons') || '0');
                     const palletCount = parseInt(response.headers.get('X-Pallet-Count') || '0');
@@ -557,6 +572,82 @@
                                 </span>
                             </div>
                         </div>`;
+
+                        const missingOrders = JSON.parse(
+                            response.headers.get('X-Missing-Orders') || '[]'
+                        );
+
+                        if (missingOrders.length > 0) {
+
+                            const warningDiv = document.getElementById('delivery-note-warning');
+
+                            warningDiv.innerHTML = '';
+                            warningDiv.style.display = 'none';
+
+                            if (missingOrders.length > 0) {
+
+                                warningDiv.innerHTML = `
+                                    <div style="
+                                        margin-top: 15px;
+                                        padding: 1.25rem;
+                                        border: 2px solid #ff8787;
+                                        border-radius: 10px;
+                                        background: #fff5f5;
+                                        color: #c92a2a;
+                                    ">
+                                        <h3 style="margin-top: 0; color: #c92a2a;">
+                                            ⚠️ Delivery Note 오더 누락 확인
+                                        </h3>
+
+                                        <p style="font-weight: 600;">
+                                            총 ${missingOrders.length}개의 오더가 누락되었습니다.
+                                        </p>
+
+                                        <p style="font-size: 0.9rem;">
+                                            아래 오더가 Picking List에는 있지만
+                                            Delivery Note Excel에는 없습니다.
+                                        </p>
+
+                                        <ul style="
+                                            list-style: none;
+                                            padding: 0;
+                                            margin-bottom: 0;
+                                        ">
+                                            ${missingOrders.map(order => {
+                                                const safeOrder = String(order).replace(/[&<>"']/g, c =>
+                                                    ({
+                                                        '&': '&amp;',
+                                                        '<': '&lt;',
+                                                        '>': '&gt;',
+                                                        '"': '&quot;',
+                                                        "'": '&#39;'
+                                                    }[c])
+                                                );
+
+                                                return `
+                                                    <li style="
+                                                        padding: 10px 14px;
+                                                        margin-bottom: 6px;
+                                                        background: #fff1f0;
+                                                        border: 1px solid #ffc9c9;
+                                                        border-left: 4px solid #e03131;
+                                                        border-radius: 6px;
+                                                        font-weight: 700;
+                                                        color: #c92a2a;
+                                                    ">
+                                                        ${safeOrder}
+                                                    </li>
+                                                `;
+                                            }).join('')}
+                                        </ul>
+                                    </div>
+                                `;
+
+                                warningDiv.style.display = 'block';
+                            }
+                        }
+
+
                 } else {
                     const errorData = await response.json();
                     statusDiv.innerText = '오류: ' + (errorData.error || '처리 중 문제가 발생했습니다.');
@@ -600,7 +691,19 @@
                     }
                 }
 
+
                 if (response.ok) {
+
+                    // Picking List에서 추출한 오더 목록 저장
+                    const matchedOrdersHeader = response.headers.get('X-Matched-Orders');
+
+                    if (!matchedOrdersHeader) {
+                        statusDiv.innerText = '오류: Picking List 오더 목록을 전달받지 못했습니다.';
+                        return;
+                    }
+
+                    window.matchedOrders = JSON.parse(matchedOrdersHeader);
+
                     const blob = await response.blob();
                     const url = window.URL.createObjectURL(blob);
                     const a = document.createElement('a');

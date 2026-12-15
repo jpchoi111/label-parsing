@@ -620,8 +620,24 @@ def parse_picking_list_endpoint():
             df.to_excel(writer, index=False, header=False, sheet_name='Sheet1')
             worksheet = writer.sheets['Sheet1']
             worksheet['A1'] = datetime.now().strftime("%Y-%m-%d")
+
+
         output.seek(0)
-        return send_file(output, as_attachment=True, download_name="picking_list_results.xlsx")
+
+        res = send_file(
+            output,
+            as_attachment=True,
+            download_name="picking_list_results.xlsx"
+        )
+
+        # Picking List에서 추출한 전체 오더 목록을 브라우저에 전달
+        res.headers["X-Matched-Orders"] = json.dumps(
+            sorted(matched_orders),
+            ensure_ascii=False
+        )
+
+        return res
+
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -1183,7 +1199,64 @@ def generate_delivery_note():
         if 'TRKNO' in source_df.columns:
             source_df['TRKNO'] = source_df['TRKNO'].apply(format_trkno)
 
-        data_to_fill = source_df[['TRKNO', 'ORDERNO', 'CUSITEMCODE', 'ITEMDETAIL', 'SRL_LOT']]
+
+        # ==================================================
+        # Picking List vs Delivery Note Order Validation
+        # ==================================================
+
+        try:
+            matched_orders = json.loads(
+                request.form.get('matched_orders', '[]')
+            )
+        except:
+            matched_orders = []
+
+        if not matched_orders:
+            return jsonify({
+                "error": "Picking List 분석 결과가 없습니다. 먼저 Picking List 분석을 진행해주세요."
+            }), 400
+
+        if 'ORDERNO' not in source_df.columns:
+            return jsonify({
+                "error": "Excel 파일에서 ORDERNO 컬럼을 찾을 수 없습니다."
+            }), 400
+
+
+        def normalize_order_no(value):
+            if pd.isna(value):
+                return ""
+
+            value = str(value).strip()
+
+            # Excel에서 숫자가 4000001234.0 형태로 읽히는 경우 처리
+            if re.fullmatch(r'\d+\.0', value):
+                value = value[:-2]
+
+            return value
+
+
+        expected_orders = {
+            normalize_order_no(order)
+            for order in matched_orders
+            if normalize_order_no(order)
+        }
+
+        excel_orders = {
+            normalize_order_no(order)
+            for order in source_df['ORDERNO']
+            if normalize_order_no(order)
+        }
+
+        missing_orders = sorted(expected_orders - excel_orders)
+
+
+        # ==================================================
+        # Validation Passed
+        # ==================================================
+
+        data_to_fill = source_df[
+            ['TRKNO', 'ORDERNO', 'CUSITEMCODE', 'ITEMDETAIL', 'SRL_LOT']
+        ]
         special_match_count = sum(1 for code in source_df['CUSITEMCODE'].astype(str).str.strip() if code in SPECIAL_CODES) if 'CUSITEMCODE' in source_df.columns else 0
         total_cartons = int(pd.to_numeric(source_df['BOXCNT'], errors='coerce').sum()) if 'BOXCNT' in source_df.columns else 0
         wb = load_workbook(template_path)
@@ -1356,9 +1429,27 @@ def generate_delivery_note():
         else:
             output.seek(0)
 
-        res = send_file(output, as_attachment=True, download_name="MEDIT_Delivery Note.xlsx")
-        res.headers.update({'X-Special-Match-Count': str(special_match_count), 'X-Total-Cartons': str(total_cartons), 'X-Pallet-Count': str(pallet_count), 'X-Box-Count': str(box_count)})
+        res = send_file(
+            output,
+            as_attachment=True,
+            download_name="MEDIT_Delivery Note.xlsx"
+        )
+
+        res.headers.update({
+            'X-Special-Match-Count': str(special_match_count),
+            'X-Total-Cartons': str(total_cartons),
+            'X-Pallet-Count': str(pallet_count),
+            'X-Box-Count': str(box_count),
+            'X-Missing-Orders': json.dumps(missing_orders, ensure_ascii=False)
+        })
+
+        res.headers["X-Missing-Orders"] = json.dumps(
+            missing_orders,
+            ensure_ascii=False
+        )
+
         return res
+
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
