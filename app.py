@@ -1362,203 +1362,312 @@ def generate_delivery_note():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-CATEGORY_ORDER_BY_LABEL = {category_label(carrier, is_rma): order for (carrier, is_rma), order in CATEGORY_ORDER.items()}
+
+CATEGORY_ORDER_BY_LABEL = {
+    category_label(carrier, is_rma): order
+    for (carrier, is_rma), order in CATEGORY_ORDER.items()
+}
+
 
 @app.route('/highlight_picking_list', methods=['POST'])
 def highlight_picking_list():
+
     file = request.files.get('picking_list')
     tracking_data_json = request.form.get('tracking_data', '[]')
+
     if not file:
         return jsonify({"error": "파일을 업로드해주세요."}), 400
-    try:
-        import pdfplumber
-        from pypdf import PdfReader, PdfWriter
-        import reportlab.pdfgen.canvas as rl_canvas
-        from reportlab.lib.colors import HexColor
-        import io
 
-        # Ref No -> Tracking Number / Category 매핑
+    try:
+        import io
+        import re
+        import json
+        import pdfplumber
+
+        from pypdf import PdfReader, PdfWriter
+
+        import reportlab.pdfgen.canvas as rl_canvas
+
+        from reportlab.lib.colors import HexColor
+        from reportlab.lib import colors as rl_colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.enums import TA_CENTER
+        from reportlab.lib.styles import (
+            getSampleStyleSheet,
+            ParagraphStyle
+        )
+
+        from reportlab.platypus import (
+            SimpleDocTemplate,
+            Paragraph,
+            Spacer,
+            Table,
+            TableStyle
+        )
+
+        from xml.sax.saxutils import escape as xml_escape
+
+        # ==================================================
+        # 1. Tracking Data Mapping
+        # ==================================================
+
         tracking_map = {}
         category_map = {}
+
         try:
             tracking_list = json.loads(tracking_data_json)
+
             for item in tracking_list:
+
                 ref = item.get('Ref No', '').strip()
                 track = item.get('Tracking Number', '').strip()
+
                 if ref and track and track != "Not Found":
                     tracking_map[ref] = track
+
                 if ref:
-                    category_map[ref] = item.get('Category', 'normal-dhl')
-        except:
+                    category_map[ref] = item.get(
+                        'Category',
+                        'normal-dhl'
+                    )
+
+        except Exception:
             pass
 
         FEDEX_TRACKING_MIN_LEN = 15
 
         def normalize_order_no(s):
+
             if not s:
                 return None
-            return re.sub(r'^RMA-?', '', s.strip(), flags=re.IGNORECASE)
+
+            return re.sub(
+                r'^RMA-?',
+                '',
+                s.strip(),
+                flags=re.IGNORECASE
+            )
 
         def is_fedex_order(order_no):
+
             track = tracking_map.get(order_no, "")
             digits = re.sub(r'\D', '', track)
+
             return len(digits) >= FEDEX_TRACKING_MIN_LEN
 
+        # ==================================================
+        # 2. Summary Item Parsing
+        # ==================================================
+
+
+        def parse_summary_items(page_text):
+
+            lines = [
+                line.strip()
+                for line in page_text.splitlines()
+                if line.strip()
+            ]
+
+            items = []
+
+            # MEDITFRA / MEDITRMA 위치 확인
+            markers = []
+
+            for idx, line in enumerate(lines):
+
+                match = re.search(
+                    r'\b(MEDITFRA|MEDITRMA)\b',
+                    line,
+                    re.IGNORECASE
+                )
+
+                if match:
+                    markers.append(
+                        (idx, match.group(1).upper())
+                    )
+
+            # 각 품목 블록 분석
+            for marker_idx, (start, category) in enumerate(markers):
+
+                end = (
+                    markers[marker_idx + 1][0]
+                    if marker_idx + 1 < len(markers)
+                    else len(lines)
+                )
+
+                block = lines[start + 1:end]
+
+                item_code = None
+                total = None
+                description = ""
+                rack = ""
+
+                # Item Code + TOTAL 추출
+                for line in block:
+
+                    match = re.match(
+                        r'^(\S+)\s+TOTAL\s*[:：]\s*([\d,]+)\s*$',
+                        line,
+                        re.IGNORECASE
+                    )
+
+                    if match:
+
+                        item_code = match.group(1).strip()
+                        total = match.group(2).replace(",", "")
+                        break
+
+                # Description + RACK 추출
+                for line in block:
+
+                    match = re.match(
+                        r'^(.*?)\s+RACK\s*[:：]\s*(.*?)\s*$',
+                        line,
+                        re.IGNORECASE
+                    )
+
+                    if match:
+
+                        description = match.group(1).strip()
+                        rack = match.group(2).strip()
+                        break
+
+                # 필수 데이터 확인
+                if not item_code or total is None:
+                    continue
+
+                items.append({
+                    "category": category,
+                    "item_code": item_code,
+                    "description": description,
+                    "total": total,
+                    "rack": rack
+                })
+
+            return items
+
+        # ==================================================
+        # 3. Natural Rack Location Sorting
+        # ==================================================
+
+        def rack_sort_key(item):
+
+            rack = item["rack"].strip().upper()
+
+            # 빈 Rack은 마지막
+            if not rack:
+                return (1, ())
+
+            parts = re.split(r'(\d+)', rack)
+
+            natural_parts = tuple(
+                (0, int(part)) if part.isdigit()
+                else (1, part)
+                for part in parts
+                if part
+            )
+
+            return (0, natural_parts)
+
+        # ==================================================
+        # 4. PDF Initialization
+        # ==================================================
+
         input_bytes = file.read()
+
         reader = PdfReader(io.BytesIO(input_bytes))
         writer = PdfWriter()
 
-        highlight_color = HexColor('#FFD700')
         border_color = HexColor('#FF8C00')
         star_color = HexColor('#CC0000')
-        fedex_color = HexColor("#F73B0C")
+        dhl_color = HexColor('#D40511')
 
-        fixed_pages = []      # 요약 페이지 등, 순서 그대로 유지할 페이지 (원래 인덱스, page)
-        order_pages = []      # 개별 오더 페이지 (카테고리 순서, 원래 인덱스, page) - 정렬 대상
+        # Summary Items
+        summary_items = []
+
+        # Order groups
+        # (category_order, original_page_index, pages)
+        order_groups = []
+
+        current_group = None
+
+        # ==================================================
+        # 5. PDF Page Processing
+        # ==================================================
 
         with pdfplumber.open(io.BytesIO(input_bytes)) as pdf:
+
             for page_num in range(len(reader.pages)):
+
                 page = reader.pages[page_num]
                 plumber_page = pdf.pages[page_num]
+
                 text = page.extract_text() or ""
-
-                if "Packing No." not in text or "OrderNo." not in text:
-                    fixed_pages.append((page_num, page))
-                    continue
-
-                matched_codes = [code for code in SPECIAL_CODES if code in text]
                 words = plumber_page.extract_words()
 
-                page_order_no = None
-                page_user_id = None
+                # --------------------------------------------------
+                # 5-1. New Order Detection
+                # Packing No.가 나오면 새로운 Order 시작
+                # --------------------------------------------------
 
-                order_match = re.search(r'OrderNo\.\s*(\S+)', text)
-                if order_match:
-                    page_order_no = order_match.group(1)
+                has_new_order = "Packing No." in text
 
-                userid_match = re.search(r'UserID\.\s*(\S+)', text)
-                if userid_match:
-                    page_user_id = userid_match.group(1)
+                if has_new_order:
 
-                fedex_lines = []
-                for w in words:
-                    if w['text'] != 'OrderNo.':
-                        continue
-                    line_top = w['top']
-                    line_words = sorted(
-                        [lw for lw in words if abs(lw['top'] - line_top) < 2],
-                        key=lambda lw: lw['x0']
-                    )
-                    try:
-                        pos = next(i for i, lw in enumerate(line_words) if lw['text'] == 'OrderNo.')
-                    except StopIteration:
-                        continue
-                    if pos + 1 >= len(line_words):
-                        continue
-                    order_value_word = line_words[pos + 1]
-                    order_no = order_value_word['text']
+                    # 이전 Order 확정
+                    if current_group is not None:
+                        order_groups.append(current_group)
 
-                    if not is_fedex_order(order_no):
-                        continue
-
-                    userid_word = next((lw for lw in line_words if lw['text'] == 'UserID.'), None)
-                    x_start = order_value_word['x1']
-                    x_end = userid_word['x0'] if userid_word else x_start + 80
-                    fedex_lines.append((line_top, x_start, x_end))
-
-                page_width = float(page.mediabox.width)
-                page_height = float(page.mediabox.height)
-
-                if matched_codes or fedex_lines:
-                    overlay_buf = io.BytesIO()
-                    c = rl_canvas.Canvas(overlay_buf, pagesize=(page_width, page_height))
-                    drawn_lines = set()
-
-                    for code in matched_codes:
-                        for w in words:
-                            if w['text'] == code:
-                                top = w['top']
-                                line_key = round(top, 1)
-                                if line_key in drawn_lines:
-                                    continue
-                                drawn_lines.add(line_key)
-
-                                line_words = [lw for lw in words if abs(lw['top'] - top) < 2]
-                                if not line_words:
-                                    continue
-
-                                x0 = min(lw['x0'] for lw in line_words) - 4
-                                x1 = max(lw['x1'] for lw in line_words) + 4
-                                line_top = min(lw['top'] for lw in line_words)
-                                line_bottom = max(lw['bottom'] for lw in line_words)
-
-                                box_y0 = page_height - line_bottom - 2
-                                box_y1 = page_height - line_top + 2
-                                box_height = box_y1 - box_y0
-
-                                c.setFillColorRGB(1, 0.84, 0, alpha=0.35)
-                                c.setStrokeColor(border_color)
-                                c.setLineWidth(1)
-                                c.rect(x0, box_y0, x1 - x0 + 20, box_height,
-                                       fill=1, stroke=1)
-
-                                c.setFillColor(star_color)
-                                c.setFont("Helvetica-Bold", 11)
-                                c.drawString(max(x0 - 18, 2), box_y0 + 2, "★")
-
-                    for line_top, x_start, x_end in fedex_lines:
-                        mid_x = (x_start + x_end) / 2
-                        font_size = 15
-                        y_offset = 17
-                        y = page_height - line_top - y_offset
-                        c.setFillColor(fedex_color)
-                        c.setFont("Helvetica-Bold", font_size)
-                        text_width = c.stringWidth("FEDEX", "Helvetica-Bold", font_size)
-                        c.drawString(mid_x - text_width / 2, y, "FEDEX")
-
-                    c.save()
-                    overlay_buf.seek(0)
-                    overlay_reader = PdfReader(overlay_buf)
-                    overlay_page = overlay_reader.pages[0]
-                    page.merge_page(overlay_page)
-
-                # 정렬 순서 결정: tracking_data의 Category 우선, 없으면 FedEx 판정으로 추정
-                category = category_map.get(normalize_order_no(page_order_no))
-                if category is None:
-                    category = 'normal-fedex' if fedex_lines else 'normal-dhl'
-                order = CATEGORY_ORDER_BY_LABEL.get(category, 99)
-
-
-
-
-                # ---------------------------------------------------------
-                # Category 결정
-                # ---------------------------------------------------------
-
-                # UserID로 RMA / Normal 판단
-                user_id_upper = (page_user_id or "").strip().upper()
-
-                if "RMA" in user_id_upper:
-                    is_rma = True
-                elif "FRA" in user_id_upper:
-                    is_rma = False
-                else:
-                    # 혹시 UserID를 못 읽은 경우 기존 tracking_data의 Category 사용
-                    existing_category = category_map.get(
-                        normalize_order_no(page_order_no)
+                    # 새로운 Order 정보 추출
+                    order_match = re.search(
+                        r'OrderNo\.\s*(\S+)',
+                        text
                     )
 
-                    if existing_category:
-                        is_rma = existing_category.startswith("rma-")
-                    else:
+                    userid_match = re.search(
+                        r'UserID\.\s*(\S+)',
+                        text
+                    )
+
+                    page_order_no = (
+                        order_match.group(1).strip()
+                        if order_match else None
+                    )
+
+                    page_user_id = (
+                        userid_match.group(1).strip()
+                        if userid_match else None
+                    )
+
+                    # --------------------------------------------------
+                    # Category 결정
+                    # --------------------------------------------------
+
+                    user_id_upper = (
+                        (page_user_id or "").strip().upper()
+                    )
+
+                    if "RMA" in user_id_upper:
+                        is_rma = True
+
+                    elif "FRA" in user_id_upper:
                         is_rma = False
 
+                    else:
 
-                # DHL / FedEx 판단
-                if fedex_lines:
-                    carrier = "fedex"
-                else:
-                    # tracking_data에 있는 Tracking Number를 fallback으로 사용
+                        existing_category = category_map.get(
+                            normalize_order_no(page_order_no)
+                        )
+
+                        if existing_category:
+                            is_rma = existing_category.startswith("rma-")
+                        else:
+                            is_rma = False
+
+                    # --------------------------------------------------
+                    # Carrier 결정
+                    # --------------------------------------------------
+
                     track = tracking_map.get(
                         normalize_order_no(page_order_no),
                         ""
@@ -1571,31 +1680,456 @@ def highlight_picking_list():
                     else:
                         carrier = "dhl"
 
+                    # 최종 Category
+                    category = category_label(carrier, is_rma)
 
-                # 최종 Category
-                category = category_label(carrier, is_rma)
+                    category_order = CATEGORY_ORDER_BY_LABEL.get(
+                        category,
+                        99
+                    )
 
-                order = CATEGORY_ORDER_BY_LABEL.get(category, 99)
+                    # 새로운 Order Group 생성
+                    current_group = (
+                        category_order,
+                        page_num,
+                        []
+                    )
 
-                order_pages.append((order, page_num, page))
+                # --------------------------------------------------
+                # 5-2. Summary / Order Page 구분
+                # --------------------------------------------------
 
-        # 카테고리 순서로 정렬 (같은 카테고리 내에서는 원래 순서 유지 - stable sort)
-        order_pages.sort(key=lambda t: (t[0], t[1]))
+                if current_group is None:
 
-        # 요약 페이지는 그대로, 개별 오더 페이지는 정렬된 순서로
-        for _, page in fixed_pages:
-            writer.add_page(page)
-        for _, _, page in order_pages:
-            writer.add_page(page)
+                    # 최초 Packing No. 이전은 Summary
+                    # 품목 데이터만 추출하고 원본 페이지는 제외
+                    summary_items.extend(
+                        parse_summary_items(text)
+                    )
+
+                    continue
+
+                else:
+
+                    # Packing No. 이후의 페이지는
+                    # 다음 Packing No.가 나올 때까지 현재 Order에 포함
+                    current_group[2].append(page)
+
+                # --------------------------------------------------
+                # 5-3. SPECIAL CODE Highlight
+                # 기존 기능 유지
+                # --------------------------------------------------
+
+                matched_codes = [
+                    code for code in SPECIAL_CODES
+                    if code in text
+                ]
+
+                # --------------------------------------------------
+                # 5-4. OrderNo. 위치 및 DHL 표시 위치 확인
+                # FedEx 표시는 제거
+                # --------------------------------------------------
+
+                dhl_lines = []
+
+                for w in words:
+
+                    if w['text'] != 'OrderNo.':
+                        continue
+
+                    line_top = w['top']
+
+                    line_words = sorted(
+                        [
+                            lw for lw in words
+                            if abs(lw['top'] - line_top) < 2
+                        ],
+                        key=lambda lw: lw['x0']
+                    )
+
+                    try:
+                        pos = next(
+                            i for i, lw in enumerate(line_words)
+                            if lw['text'] == 'OrderNo.'
+                        )
+
+                    except StopIteration:
+                        continue
+
+                    if pos + 1 >= len(line_words):
+                        continue
+
+                    order_value_word = line_words[pos + 1]
+                    order_no = order_value_word['text']
+
+                    userid_word = next(
+                        (
+                            lw for lw in line_words
+                            if lw['text'] == 'UserID.'
+                        ),
+                        None
+                    )
+
+                    # FedEx가 아닌 경우에만 DHL 표시
+                    if not is_fedex_order(order_no):
+
+                        x_start = order_value_word['x1']
+
+                        x_end = (
+                            userid_word['x0']
+                            if userid_word
+                            else x_start + 80
+                        )
+
+                        dhl_lines.append(
+                            (line_top, x_start, x_end)
+                        )
+
+                # --------------------------------------------------
+                # 5-5. Highlight / DHL Overlay
+                # --------------------------------------------------
+
+                if matched_codes or dhl_lines:
+
+                    page_width = float(page.mediabox.width)
+                    page_height = float(page.mediabox.height)
+
+                    overlay_buf = io.BytesIO()
+
+                    c = rl_canvas.Canvas(
+                        overlay_buf,
+                        pagesize=(page_width, page_height)
+                    )
+
+                    drawn_lines = set()
+
+                    # SPECIAL CODE Highlight
+                    for code in matched_codes:
+
+                        for w in words:
+
+                            if w['text'] != code:
+                                continue
+
+                            top = w['top']
+                            line_key = round(top, 1)
+
+                            if line_key in drawn_lines:
+                                continue
+
+                            drawn_lines.add(line_key)
+
+                            line_words = [
+                                lw for lw in words
+                                if abs(lw['top'] - top) < 2
+                            ]
+
+                            if not line_words:
+                                continue
+
+                            x0 = min(
+                                lw['x0'] for lw in line_words
+                            ) - 4
+
+                            x1 = max(
+                                lw['x1'] for lw in line_words
+                            ) + 4
+
+                            line_top = min(
+                                lw['top'] for lw in line_words
+                            )
+
+                            line_bottom = max(
+                                lw['bottom'] for lw in line_words
+                            )
+
+                            box_y0 = page_height - line_bottom - 2
+                            box_y1 = page_height - line_top + 2
+                            box_height = box_y1 - box_y0
+
+                            c.setFillColorRGB(
+                                1, 0.84, 0,
+                                alpha=0.35
+                            )
+
+                            c.setStrokeColor(border_color)
+                            c.setLineWidth(1)
+
+                            c.rect(
+                                x0,
+                                box_y0,
+                                x1 - x0 + 20,
+                                box_height,
+                                fill=1,
+                                stroke=1
+                            )
+
+                            c.setFillColor(star_color)
+                            c.setFont("Helvetica-Bold", 11)
+
+                            c.drawString(
+                                max(x0 - 18, 2),
+                                box_y0 + 2,
+                                "★"
+                            )
+
+                    # DHL 표시
+                    for line_top, x_start, x_end in dhl_lines:
+
+                        mid_x = (x_start + x_end) / 2
+
+                        font_size = 15
+                        y_offset = 17
+
+                        y = page_height - line_top - y_offset
+
+                        c.setFillColor(dhl_color)
+
+                        c.setFont(
+                            "Helvetica-Bold",
+                            font_size
+                        )
+
+                        text_width = c.stringWidth(
+                            "DHL",
+                            "Helvetica-Bold",
+                            font_size
+                        )
+
+                        c.drawString(
+                            mid_x - text_width / 2,
+                            y,
+                            "DHL"
+                        )
+
+                    c.save()
+                    overlay_buf.seek(0)
+
+                    overlay_reader = PdfReader(overlay_buf)
+
+                    page.merge_page(
+                        overlay_reader.pages[0]
+                    )
+
+        # ==================================================
+        # 6. 마지막 Order Group 확정
+        # ==================================================
+
+        if current_group is not None:
+            order_groups.append(current_group)
+
+        # ==================================================
+        # 7. Order 단위 정렬
+        # 같은 Category에서는 원래 PDF 순서 유지
+        # ==================================================
+
+        order_groups.sort(
+            key=lambda g: (g[0], g[1])
+        )
+
+        # ==================================================
+        # 8. New Summary PDF Generation
+        # ==================================================
+
+        fra_items = [
+            item for item in summary_items
+            if item["category"] == "MEDITFRA"
+        ]
+
+        rma_items = [
+            item for item in summary_items
+            if item["category"] == "MEDITRMA"
+        ]
+
+        # 각각 Rack Location 오름차순 정렬
+        fra_items.sort(key=rack_sort_key)
+        rma_items.sort(key=rack_sort_key)
+
+        if not fra_items and not rma_items:
+
+            raise ValueError(
+                "Summary 품목 데이터를 추출하지 못했습니다. "
+                "원본 Summary의 PDF 텍스트 구조를 확인해주세요."
+            )
+
+        summary_buffer = io.BytesIO()
+
+        doc = SimpleDocTemplate(
+            summary_buffer,
+            pagesize=A4,
+            rightMargin=35,
+            leftMargin=35,
+            topMargin=30,
+            bottomMargin=30
+        )
+
+        styles = getSampleStyleSheet()
+
+        title_style = ParagraphStyle(
+            "SummaryTitle",
+            parent=styles["Title"],
+            fontName="Helvetica-Bold",
+            fontSize=16,
+            leading=20,
+            spaceAfter=12
+        )
+
+        section_style = ParagraphStyle(
+            "SummarySection",
+            parent=styles["Heading2"],
+            fontName="Helvetica-Bold",
+            fontSize=12,
+            leading=15,
+            spaceBefore=10,
+            spaceAfter=6
+        )
+
+        header_style = ParagraphStyle(
+            "SummaryHeader",
+            fontName="Helvetica-Bold",
+            fontSize=8,
+            leading=10,
+            alignment=TA_CENTER,
+            textColor=rl_colors.white
+        )
+
+        body_style = ParagraphStyle(
+            "SummaryBody",
+            fontName="Helvetica",
+            fontSize=8,
+            leading=10
+        )
+
+        center_style = ParagraphStyle(
+            "SummaryCenter",
+            parent=body_style,
+            alignment=TA_CENTER
+        )
+
+        story = []
+
+        story.append(
+            Paragraph(
+                "PICKING TOTAL LIST",
+                title_style
+            )
+        )
+
+        # Summary Section 생성
+        for section_name, section_items in [
+            ("MEDITFRA", fra_items),
+            ("MEDITRMA", rma_items)
+        ]:
+
+            if not section_items:
+                continue
+
+            story.append(
+                Paragraph(
+                    f"{section_name} ({len(section_items)} Items)",
+                    section_style
+                )
+            )
+
+            table_data = [[
+                Paragraph("Item Code", header_style),
+                Paragraph("Description", header_style),
+                Paragraph("Total", header_style),
+                Paragraph("Rack Location", header_style)
+            ]]
+
+            for item in section_items:
+
+                table_data.append([
+                    Paragraph(
+                        xml_escape(item["item_code"]),
+                        body_style
+                    ),
+                    Paragraph(
+                        xml_escape(item["description"]),
+                        body_style
+                    ),
+                    Paragraph(
+                        xml_escape(item["total"]),
+                        center_style
+                    ),
+                    Paragraph(
+                        xml_escape(item["rack"] or "-"),
+                        center_style
+                    )
+                ])
+
+            summary_table = Table(
+                table_data,
+                colWidths=[100, 285, 50, 90],
+                repeatRows=1
+            )
+
+            summary_table.setStyle(
+                TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0),
+                     rl_colors.HexColor("#404040")),
+
+                    ("GRID", (0, 0), (-1, -1), 0.5,
+                     rl_colors.HexColor("#AAAAAA")),
+
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+
+                    ("ALIGN", (2, 1), (-1, -1), "CENTER"),
+
+                    ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ])
+            )
+
+            story.append(summary_table)
+            story.append(Spacer(1, 12))
+
+        doc.build(story)
+
+        summary_buffer.seek(0)
+
+        summary_reader = PdfReader(summary_buffer)
+
+        # ==================================================
+        # 9. Final PDF Composition
+        # New Summary → Sorted Order Groups
+        # ==================================================
+
+        # 새 Summary 페이지 추가
+        for summary_page in summary_reader.pages:
+            writer.add_page(summary_page)
+
+        # 기존 Order 페이지 추가
+        for _, _, pages in order_groups:
+
+            for page in pages:
+                writer.add_page(page)
+
+        # ==================================================
+        # 10. PDF Output
+        # ==================================================
 
         output = io.BytesIO()
+
         writer.write(output)
         output.seek(0)
-        return send_file(output, mimetype='application/pdf',
-                          as_attachment=False,
-                          download_name='picking_highlighted.pdf')
+
+        return send_file(
+            output,
+            mimetype='application/pdf',
+            as_attachment=False,
+            download_name='picking_highlighted.pdf'
+        )
+
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+
+        return jsonify({
+            "error": str(e)
+        }), 500
 
 
 if __name__ == '__main__':
