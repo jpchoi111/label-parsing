@@ -718,6 +718,15 @@ def _print_filter_impl():
             barcode_results = []
             analysis_text = first_text
 
+            # Priority 서비스 여부 확인
+            is_priority = bool(
+                re.search(
+                    r'\bPRIORITY\b',
+                    analysis_text,
+                    re.IGNORECASE
+                )
+            )
+
             if not first_text.strip():
                 try:
                     with pdfium_lock:
@@ -791,19 +800,33 @@ def _print_filter_impl():
                 )
             )
 
-            # FedEx REF
+
+
+            # FedEx REF - 전체 파일명 (확장자 및 RMA 접두사 제외)
             ref_no = None
 
             if is_fedex:
-                filename_base = os.path.splitext(name)[0]
+                ref_no = os.path.splitext(name)[0]
 
-                file_ref_match = re.search(
-                    r'(?<!\d)(400\d{7})(?!\d)',
-                    filename_base
+                ref_no = re.sub(
+                    r'^RMA[_\-\s]*',
+                    '',
+                    ref_no,
+                    flags=re.IGNORECASE
                 )
 
-                if file_ref_match:
-                    ref_no = file_ref_match.group(1)
+
+
+            # FedEx Service Type 확인
+            service_match = re.search(
+                r'01␝[^␝]*␝(\d{3})␝',
+                analysis_text
+            )
+
+            service_code = service_match.group(1) if service_match else None
+            is_priority = service_code == '276'
+
+
 
             fedex_pages_debug = (
                 fedex_piece_match.group(1)
@@ -1052,14 +1075,37 @@ def _print_filter_impl():
                             14
                         )
 
-                        ref_x = page_width - 120
-                        ref_y = page_height - 110
+                        ref_x = page_width / 2
 
-                        c.drawString(
+                        if is_priority:
+                            ref_y = page_height * 0.47
+                        else:
+                            ref_y = page_height * 0.49
+
+                        # 기본 폰트 크기
+                        font_size = 10
+                        max_width = page_width - 20
+
+                        # 파일명이 길면 자동으로 폰트 크기 축소
+                        while (
+                            c.stringWidth(
+                                ref_no,
+                                "Helvetica-Bold",
+                                font_size
+                            ) > max_width
+                            and font_size > 5
+                        ):
+                            font_size -= 0.5
+
+                        c.setFont("Helvetica-Bold", font_size)
+
+                        # 가로 중앙 정렬
+                        c.drawCentredString(
                             ref_x,
                             ref_y,
                             ref_no
                         )
+
 
                         c.save()
 
@@ -1463,18 +1509,31 @@ CATEGORY_ORDER_BY_LABEL = {
 @app.route('/highlight_picking_list', methods=['POST'])
 def highlight_picking_list():
 
+    import io
+    import re
+    import json
+    import os
+    import pdfplumber
+
     file = request.files.get('picking_list')
     tracking_data_json = request.form.get('tracking_data', '[]')
+
+    grouped_filenames_json = request.form.get(
+        'grouped_filenames',
+        '[]'
+    )
+
+    try:
+        grouped_filenames = json.loads(grouped_filenames_json)
+    except (json.JSONDecodeError, TypeError):
+        grouped_filenames = []
+
+    print("[GROUP DEBUG] Received filenames:", grouped_filenames)
 
     if not file:
         return jsonify({"error": "파일을 업로드해주세요."}), 400
 
     try:
-        import io
-        import re
-        import json
-        import pdfplumber
-
         from pypdf import PdfReader, PdfWriter
 
         import reportlab.pdfgen.canvas as rl_canvas
@@ -1538,6 +1597,78 @@ def highlight_picking_list():
                 s.strip(),
                 flags=re.IGNORECASE
             )
+
+
+        def parse_grouped_filename(filename):
+            stem = os.path.splitext(os.path.basename(filename))[0]
+            
+            print("[GROUP DEBUG] Received filenames:", grouped_filenames)
+            
+            # Order 번호 추출용으로만 RMA- 제거
+            clean_stem = re.sub(
+                r'^RMA-',
+                '',
+                stem,
+                flags=re.IGNORECASE
+            )
+
+            match = re.fullmatch(
+                r'(\d{10})((?:[;-]{1,2}\d{1,10})+)',
+                clean_stem
+            )
+
+            if not match:
+                return None
+
+            base_order = match.group(1)
+            suffix_part = match.group(2)
+
+            suffixes = re.findall(
+                r'[;-]{1,2}(\d{1,10})',
+                suffix_part
+            )
+
+            orders = [base_order]
+
+            for suffix in suffixes:
+                if len(suffix) == len(base_order):
+                    order_no = suffix
+                else:
+                    order_no = base_order[:-len(suffix)] + suffix
+
+                orders.append(order_no)
+
+            return {
+                'display': stem,
+                'orders': orders
+            }
+
+        # 그룹 파일명과 Order 번호 연결
+
+        grouped_filename_map = {}
+
+        for filename in grouped_filenames:
+
+            parsed = parse_grouped_filename(filename)
+
+            print(
+                "[GROUP DEBUG] Parsing:",
+                filename,
+                "=>",
+                parsed
+            )
+
+            if not parsed:
+                continue
+
+            for order_no in parsed['orders']:
+                grouped_filename_map[
+                    normalize_order_no(order_no)
+                ] = parsed['display']
+
+        print("[GROUP DEBUG] Filename map:", grouped_filename_map)
+
+
 
         def is_fedex_order(order_no):
 
@@ -1681,6 +1812,7 @@ def highlight_picking_list():
         order_groups = []
 
         current_group = None
+        current_group_filename = None
 
         # ==================================================
         # 5. PDF Page Processing
@@ -1723,6 +1855,20 @@ def highlight_picking_list():
                     page_order_no = (
                         order_match.group(1).strip()
                         if order_match else None
+                    )
+
+                    # 현재 Order에 해당하는 그룹 파일명 확인
+                    normalized_order_no = normalize_order_no(page_order_no)
+
+                    current_group_filename = grouped_filename_map.get(
+                        normalized_order_no
+                    )
+
+                    print(
+                        "[GROUP DEBUG] Picking Order:",
+                        page_order_no,
+                        "=> Filename:",
+                        current_group_filename
                     )
 
                     page_user_id = (
@@ -1879,8 +2025,14 @@ def highlight_picking_list():
                 # --------------------------------------------------
                 # 5-5. Highlight / DHL Overlay
                 # --------------------------------------------------
+                group_filename = current_group_filename
 
-                if matched_codes or dhl_lines:
+                print(
+                    "[GROUP DEBUG] Overlay:",
+                    group_filename
+                )
+
+                if matched_codes or dhl_lines or group_filename:
 
                     page_width = float(page.mediabox.width)
                     page_height = float(page.mediabox.height)
@@ -1991,6 +2143,30 @@ def highlight_picking_list():
                             mid_x - text_width / 2,
                             y,
                             "DHL"
+                        )
+
+
+                    # 그룹 Invoice 파일명 표시
+                    if group_filename:
+
+                        font_size = 10
+
+                        text_width = c.stringWidth(
+                            group_filename,
+                            "Helvetica-Bold",
+                            font_size
+                        )
+
+                        x = page_width - text_width - 140
+                        y = page_height - 115
+
+                        c.setFillColorRGB(0.15, 0.15, 0.65)
+                        c.setFont("Helvetica-Bold", font_size)
+
+                        c.drawString(
+                            x,
+                            y,
+                            group_filename
                         )
 
                     c.save()

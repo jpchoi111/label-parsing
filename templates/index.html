@@ -802,16 +802,40 @@
             processPickingList(overrides);
         }        
 
+
+
         async function highlightAndPrint() {
             const fileInput = document.getElementById('picking-list-file');
-            if (!fileInput.files[0]) { alert('Picking List PDF 파일을 선택해주세요.'); return; }
+            if (!fileInput.files[0]) {
+                alert('Picking List PDF 파일을 선택해주세요.');
+                return;
+            }
 
             const statusDiv = document.getElementById('status');
             statusDiv.innerText = '라벨링 항목 표시 중...';
 
             const formData = new FormData();
+
             formData.append('picking_list', fileInput.files[0]);
-            formData.append('tracking_data', JSON.stringify(currentAnalysisResults));    
+            formData.append('tracking_data', JSON.stringify(currentAnalysisResults));
+
+            // 여러 Order가 하나의 파일명으로 묶인 경우에만 전달
+            const groupedFilenames = allFiles
+                .map(item => item.file.name)
+                .filter(name => {
+                    const stem = name
+                        .replace(/\.pdf$/i, '')
+                        .replace(/^RMA-/i, '');
+                    return /^\d{10}(?:[;-]{1,2}\d{1,10})+$/.test(stem);
+                });
+
+            console.log('[GROUP DEBUG] All files:', allFiles.map(item => item.file.name));
+            console.log('[GROUP DEBUG] Grouped filenames:', groupedFilenames);
+
+            formData.append(
+                'grouped_filenames',
+                JSON.stringify(groupedFilenames)
+            );
 
             try {
                 const response = await fetch('/highlight_picking_list', {
@@ -826,6 +850,7 @@
                     iframe.style.display = 'none';
                     iframe.src = url;
                     document.body.appendChild(iframe);
+
                     iframe.onload = function() {
                         iframe.contentWindow.focus();
                         iframe.contentWindow.print();
@@ -840,7 +865,6 @@
                 statusDiv.innerText = '오류가 발생했습니다.';
             }
         }
-
 
         async function processAll(action) {
             if (allFiles.length === 0) { alert('파일을 먼저 추가해주세요.'); return; }
